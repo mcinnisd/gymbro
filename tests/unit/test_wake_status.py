@@ -295,3 +295,31 @@ def test_login_retries_once_then_reuses_cached_tokens(monkeypatch, tmp_path):
     assert "garth-token-blob" not in cache.read_text()
     assert sync.init_garmin_api_for_user(str(UID), key) is not None
     assert logins == [None, None, "garth-token-blob"]
+
+def test_activity_before_6am_local_is_not_a_wake_up():
+    shell = {
+        "dailySleepDTO": {"id": None, "sleepStartTimestampGMT": None, "sleepEndTimestampGMT": None},
+        "sleepLevels": [],
+    }
+    _sleep(shell)
+    hr = _hr("2026-11-23T05:00:00", "2026-11-23T05:50:00", 78)
+    hr += _hr("2026-11-23T05:52:00", "2026-11-23T07:00:00", 47)
+    _daily(hr, _buckets([
+        ("2026-11-23T05:00:00", "2026-11-23T05:15:00", 120),
+        ("2026-11-23T05:15:00", "2026-11-23T05:30:00", 120),
+        ("2026-11-23T05:30:00", "2026-11-23T05:45:00", 120),
+        ("2026-11-23T05:45:00", "2026-11-23T06:00:00", 120),
+        ("2026-11-23T06:00:00", "2026-11-23T07:00:00", 0),
+    ]))
+    result = _status()
+    assert result["signal"] is None
+    assert result["state"] != "up"
+
+def test_timezone_defaults_to_pacific_not_eastern(monkeypatch):
+    monkeypatch.delenv("GYMBRO_ATHLETE_TIMEZONE", raising=False)
+    result = get_wake_status(str(UID), as_of=DAY)
+    assert result["timezone"] == "America/Los_Angeles"
+    monkeypatch.setenv("GYMBRO_ATHLETE_TIMEZONE", "America/New_York")
+    assert get_wake_status(str(UID), as_of=DAY)["timezone"] == "America/New_York"
+    # An explicit argument still wins.
+    assert get_wake_status(str(UID), as_of=DAY, timezone=LA)["timezone"] == LA

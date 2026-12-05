@@ -14,6 +14,7 @@ import logging
 from datetime import datetime, timedelta, timezone, date
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.athlete_tz import local_today
 from app.supabase_client import supabase, is_missing_relation_error
 from app.health_hub.ingestion_service import get_unified_activities
 
@@ -133,6 +134,17 @@ def _parse_datetime(raw: Any) -> Optional[datetime]:
 
 def _today() -> date:
     return datetime.now(timezone.utc).date()
+
+
+# Garmin dates a night by the day you wake up. A sleep/HRV row dated D is "last night"
+# only when as_of is D. A row dated earlier is a prior night: the new night has not
+# synced yet (watch worn at night, phone uploads late), so it must not stand in for it.
+VERY_SHORT_SLEEP_HOURS = 4.0
+VERY_SHORT_SLEEP_SCORE = 30.0
+
+
+def _is_prior_night(row_date: Optional[date], as_of: date) -> bool:
+    return row_date is not None and row_date < as_of
 
 
 def _band_for_score(score: Optional[float]) -> Optional[str]:
@@ -620,12 +632,12 @@ def get_readiness(user_id: str, as_of: Optional[str] = None) -> Dict[str, Any]:
 
     Args:
         user_id: Server-bound athlete id (MCP strips client-supplied user_id).
-        as_of: Optional YYYY-MM-DD (defaults to today UTC).
+        as_of: Optional YYYY-MM-DD (defaults to today in the athlete's time zone).
     """
     try:
-        as_of_date = _parse_date(as_of) if as_of else _today()
+        as_of_date = _parse_date(as_of) if as_of else None
         if as_of_date is None:
-            as_of_date = _today()
+            as_of_date = local_today(user_id)
 
         records = _load_biometrics(user_id, as_of_date)
         present: List[Dict[str, Any]] = []
@@ -645,7 +657,34 @@ def get_readiness(user_id: str, as_of: Optional[str] = None) -> Dict[str, Any]:
         sleep_used_date = sleep_date or hours_date
         sleep_used_row = sleep_row or hours_row
         sleep_val = score_sleep(sleep_score, sleep_hours)
-        if sleep_val is not None and sleep_used_date is not None:
+        sleep_status: Dict[str, Any] = {"state": "missing", "expected_date": as_of_date.isoformat()}
+        if sleep_val is not None and sleep_used_date is not None and _is_prior_night(sleep_used_date, as_of_date):
+            # Last night has not landed. Do not score an earlier night as if it were last night.
+            sleep_status = {
+                "state": "pending",
+                "expected_date": as_of_date.isoformat(),
+                "latest_sleep_date": sleep_used_date.isoformat(),
+                "latest_sleep_hours": sleep_hours,
+                "latest_sleep_score": sleep_score,
+                "included_in_score": False,
+            }
+            missing.append(_missing_entry(
+                spec_by_id["sleep"],
+                f"Sleep for {as_of_date.isoformat()} has not synced yet (watch/phone upload pending). "
+                f"Latest on file is {sleep_used_date.isoformat()} ({sleep_hours}h, score {sleep_score}); not used.",
+            ))
+        elif sleep_val is not None and sleep_used_date is not None:
+            sleep_status = {
+                "state": "current",
+                "expected_date": as_of_date.isoformat(),
+                "sleep_date": sleep_used_date.isoformat(),
+                "included_in_score": True,
+            }
+            if (
+                sleep_hours is not None and sleep_hours < VERY_SHORT_SLEEP_HOURS
+                and sleep_score is not None and sleep_score < VERY_SHORT_SLEEP_SCORE
+            ):
+                sleep_status["flag"] = "very_short_night"
             present.append({
                 **spec_by_id["sleep"],
                 "raw": {
@@ -676,7 +715,13 @@ def get_readiness(user_id: str, as_of: Optional[str] = None) -> Dict[str, Any]:
                     break
         hrv_baseline = _baseline_mean(records, ("hrv", "hrv_ms"), as_of_date, hrv_date)
         hrv_val = score_hrv(hrv, hrv_baseline, hrv_status)
-        if hrv_val is not None and hrv_date is not None:
+        if hrv_val is not None and hrv_date is not None and _is_prior_night(hrv_date, as_of_date):
+            missing.append(_missing_entry(
+                spec_by_id["hrv"],
+                f"Overnight HRV for {as_of_date.isoformat()} has not synced yet. "
+                f"Latest on file is {hrv_date.isoformat()} ({hrv} ms); not used.",
+            ))
+        elif hrv_val is not None and hrv_date is not None:
             present.append({
                 **spec_by_id["hrv"],
                 "raw": {
@@ -910,13 +955,28 @@ def get_readiness(user_id: str, as_of: Optional[str] = None) -> Dict[str, Any]:
                 "freshness": _biomarker_freshness(test_date, as_of_date) if test_date else None,
             }
 
-        return compose_readiness(
+        result = compose_readiness(
             present,
             missing,
             as_of=as_of_date,
             penalty=penalty,
             penalty_raw=penalty_raw,
         )
+        result["sleep_status"] = sleep_status
+        if sleep_status["state"] == "pending":
+            result["notes"].append(
+                f"Sleep for {sleep_status['expected_date']} is pending; the latest sleep on file "
+                f"({sleep_status['latest_sleep_date']}, {sleep_status['latest_sleep_hours']}h, "
+                f"score {sleep_status['latest_sleep_score']}) is a prior night and is excluded. "
+                "Treat this readiness as provisional; re-check after the watch syncs."
+            )
+        elif sleep_status.get("flag") == "very_short_night":
+            result["notes"].append(
+                f"Sleep on {sleep_status['sleep_date']} is very short (under {VERY_SHORT_SLEEP_HOURS:.0f}h, "
+                f"score under {VERY_SHORT_SLEEP_SCORE:.0f}). If you slept longer, the watch may have "
+                "cut the session; confirm with the athlete before coaching on it."
+            )
+        return result
     except Exception as exc:
         logger.error("Error computing readiness for user %s: %s", user_id, exc)
         return {
