@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.athlete_tz import DEFAULT_TZ, resolve_tz_name
+from app.athlete_tz import as_zone, user_tz_name
 from app.garmin.scope import normalize_garmin_user_id
 from app.supabase_client import supabase
 
@@ -24,7 +24,7 @@ def get_wake_status(user_id: str, as_of: Optional[str] = None, timezone: Optiona
         return _out(user_id=user_id, status="error", reason="supabase client is not configured", message="supabase client is not configured")
     uid = normalize_garmin_user_id(user_id)
     user = _user(uid)
-    tz_name = _tz_name(timezone, user)
+    tz_name = _tz_name(timezone, user, uid)
     zone = _zone(tz_name)
     day = _day(as_of) if as_of else datetime.now(zone).date()
     if as_of and day is None:
@@ -253,15 +253,12 @@ def _one(table, uid, day):
     rows = res.data or []
     return rows[0] if rows else None
 
-def _tz_name(explicit, user) -> str:
+def _tz_name(explicit, user, user_id) -> str:
     goals = (user or {}).get("goals") if isinstance(user, dict) else None
-    return resolve_tz_name(explicit, goals)
+    return user_tz_name(user_id, explicit=explicit, goals=goals)
 
-def _zone(name: str) -> ZoneInfo:
-    try:
-        return ZoneInfo(name)
-    except ZoneInfoNotFoundError:
-        return ZoneInfo(DEFAULT_TZ)
+def _zone(name: str):
+    return as_zone(name)
 
 def _out(**fields) -> dict:
     payload = {key: fields.get(key) for key in (

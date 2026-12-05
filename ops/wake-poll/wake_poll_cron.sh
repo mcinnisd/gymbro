@@ -30,14 +30,29 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$MARKER_DIR" "$OPS" "$SLOT_DIR"
-ts="$(TZ="$ATHLETE_TZ" date +'%Y-%m-%d %H:%M:%S %Z')"
-today="$(TZ="$ATHLETE_TZ" date +%F)"
+# Local date/time in the resolved zone. WAKE_POLL_NOW is for tests.
+_now="${WAKE_POLL_NOW:-now}"
+ts="$(TZ="$ATHLETE_TZ" date -d "$_now" +'%Y-%m-%d %H:%M:%S %Z')"
+today="$(TZ="$ATHLETE_TZ" date -d "$_now" +%F)"
+read -r h m < <(TZ="$ATHLETE_TZ" date -d "$_now" +'%H %M')
+mins=$(( 10#$h * 60 + 10#$m ))
+# Cron now fires around the clock; only 07:00–11:00 local is a real slot.
+# Catch-up already applied the same window. Manual runs are allowed anytime.
+if [[ "$trigger" != "manual" ]]; then
+  if (( mins < 7 * 60 || mins > 11 * 60 )); then
+    exit 0
+  fi
+fi
 if [[ -z "$slot" ]]; then
   # Floor to the 15-minute slot this run belongs to.
-  read -r h m < <(TZ="$ATHLETE_TZ" date +'%H %M')
   slot="$(printf '%02d:%02d' "$((10#$h))" "$(( (10#$m / 15) * 15 ))")"
+  if [[ "$trigger" == "cron" ]] && (( 10#$m % 15 != 0 || mins > 11 * 60 )); then
+    exit 0
+  fi
 fi
+unset _now
+
+mkdir -p "$MARKER_DIR" "$OPS" "$SLOT_DIR"
 slot_key="$SLOT_DIR/$today/${slot/:/}"
 mkdir -p "$SLOT_DIR/$today"
 

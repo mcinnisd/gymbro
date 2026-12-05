@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs the most recent 07:00–11:00 slot if cron never started it, e.g. after
-# the box was frozen or cron was down. Quiet when there is nothing to do.
-# Cron calls this every minute 07:00–11:59 and at @reboot.
+# Runs the most recent 07:00–11:00 (resolved-zone) slot if cron never started
+# it, e.g. after the box was frozen or cron was down. Quiet when there is
+# nothing to do. Cron calls this every minute and at @reboot; this script
+# exits immediately outside 07:00–11:59 in the athlete's resolved zone.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/athlete_tz.sh"
@@ -11,10 +12,10 @@ SLOT_DIR="$OPS/slots"
 MARKER_DIR="$OPS/markers"
 trigger="${1:-catchup}"
 
-# WAKE_POLL_NOW ("YYYY-MM-DD HH:MM") is for tests.
+# WAKE_POLL_NOW ("YYYY-MM-DD HH:MM" or with a zone) is for tests.
 read -r today h m < <(TZ="$ATHLETE_TZ" date -d "${WAKE_POLL_NOW:-now}" +'%F %H %M')
 mins=$(( 10#$h * 60 + 10#$m ))
-# Window: slots 07:00 through 11:00, catch-up allowed until 11:59.
+# Window: slots 07:00 through 11:00, catch-up allowed until 11:59, in ATHLETE_TZ.
 (( mins >= 7 * 60 && mins < 12 * 60 )) || exit 0
 # The slot minute itself belongs to cron's own entry.
 if (( 10#$m % 15 == 0 && mins <= 11 * 60 )) && [[ "$trigger" == catchup ]]; then
