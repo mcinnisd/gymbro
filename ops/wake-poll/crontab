@@ -1,6 +1,8 @@
-# Gymbro prod wake poller (box clock is America/Detroit). Installed by
+# Gymbro prod wake poller. Slots run in the athlete's zone (CRON_TZ below; keep it
+# equal to GYMBRO_ATHLETE_TIMEZONE / users.goals.timezone). Installed by
 # ops/wake-poll/install.sh as /workspace/gymbro-ops/crontab.installed.
 SHELL=/bin/bash
+CRON_TZ=America/Los_Angeles
 PATH=/usr/local/bin:/usr/bin:/bin
 */15 7-10 * * * /workspace/gymbro-ops/wake_poll_cron.sh --trigger cron
 0 11 * * * /workspace/gymbro-ops/wake_poll_cron.sh --trigger cron

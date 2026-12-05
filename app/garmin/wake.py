@@ -7,11 +7,14 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.athlete_tz import DEFAULT_TZ, resolve_tz_name
 from app.garmin.scope import normalize_garmin_user_id
 from app.supabase_client import supabase
 
-DEFAULT_TZ = "America/Detroit"
 _EARLY = 5
+# Medium-confidence "activity" wakes are ignored before this local hour: movement in the
+# small hours is as likely a bathroom trip or bedtime as a wake-up (Dec 4: 2 AM PT).
+_ACTIVITY_EARLY = 6
 _WINDOW = 25
 _HR_DELTA = 12
 _MIN_STEPS = 80
@@ -142,7 +145,7 @@ def _off_wrist(facts, samples, day, zone):
 def _activity(samples, buckets, resting, day, zone):
     if resting is None:
         return None
-    earliest = _at(day, _EARLY, zone)
+    earliest = _at(day, _ACTIVITY_EARLY, zone)
     window = timedelta(minutes=_WINDOW)
     last = _last(samples, buckets)
     if last is None or last < earliest + window:
@@ -251,14 +254,8 @@ def _one(table, uid, day):
     return rows[0] if rows else None
 
 def _tz_name(explicit, user) -> str:
-    if explicit and str(explicit).strip():
-        return str(explicit).strip()
     goals = (user or {}).get("goals") if isinstance(user, dict) else None
-    if isinstance(goals, dict):
-        for key in ("timezone", "time_zone", "tz"):
-            if isinstance(goals.get(key), str) and goals[key].strip():
-                return goals[key].strip()
-    return os.environ.get("GYMBRO_ATHLETE_TIMEZONE", "").strip() or DEFAULT_TZ
+    return resolve_tz_name(explicit, goals)
 
 def _zone(name: str) -> ZoneInfo:
     try:

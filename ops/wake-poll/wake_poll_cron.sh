@@ -10,6 +10,7 @@
 #   wake_poll_cron.sh [--trigger cron|catchup|manual] [--slot HH:MM]
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/athlete_tz.sh"
 ROOT="${GYMBRO_PROD_ROOT:-/workspace/gymbro-prod}"
 OPS="${GYMBRO_OPS_DIR:-/workspace/gymbro-ops}"
 LOG="$OPS/wake-poll.log"
@@ -30,11 +31,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "$MARKER_DIR" "$OPS" "$SLOT_DIR"
-ts="$(TZ=America/Detroit date +'%Y-%m-%d %H:%M:%S %Z')"
-today="$(TZ=America/Detroit date +%F)"
+ts="$(TZ="$ATHLETE_TZ" date +'%Y-%m-%d %H:%M:%S %Z')"
+today="$(TZ="$ATHLETE_TZ" date +%F)"
 if [[ -z "$slot" ]]; then
   # Floor to the 15-minute slot this run belongs to.
-  read -r h m < <(TZ=America/Detroit date +'%H %M')
+  read -r h m < <(TZ="$ATHLETE_TZ" date +'%H %M')
   slot="$(printf '%02d:%02d' "$((10#$h))" "$(( (10#$m / 15) * 15 ))")"
 fi
 slot_key="$SLOT_DIR/$today/${slot/:/}"
@@ -56,7 +57,7 @@ fi
 finish() {
   local rc="${1:-$?}"
   echo "$rc" >"$slot_key.done"
-  echo "[$(TZ=America/Detroit date +'%Y-%m-%d %H:%M:%S %Z')] END slot=$today $slot trigger=$trigger exit=$rc" >>"$LOG"
+  echo "[$(TZ="$ATHLETE_TZ" date +'%Y-%m-%d %H:%M:%S %Z')] END slot=$today $slot trigger=$trigger exit=$rc" >>"$LOG"
 }
 trap 'finish $?' EXIT
 
@@ -94,7 +95,7 @@ trap 'rc=$?; cleanup; finish "$rc"' EXIT
 set +e
 (
   cd "$ROOT"
-  PYTHONPATH=. .venv/bin/python -m app.garmin.cli wake-poll --user-id "$USER_ID" --json
+  PYTHONPATH=. .venv/bin/python -m app.garmin.cli wake-poll --user-id "$USER_ID" --timezone "$ATHLETE_TZ" --json
 ) >"$tmp_out" 2>"$tmp_err"
 rc=$?
 set -e
@@ -144,7 +145,7 @@ fi
 
 day="${WAKE_DATE:-}"
 if [[ -z "$day" ]]; then
-  day="$(TZ=America/Detroit date +%F)"
+  day="$(TZ="$ATHLETE_TZ" date +%F)"
 fi
 marker="$MARKER_DIR/wake-up-$day"
 

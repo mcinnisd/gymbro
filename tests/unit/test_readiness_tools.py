@@ -1,5 +1,8 @@
 from datetime import datetime, timedelta, timezone, date
 
+from zoneinfo import ZoneInfo
+
+from app.athlete_tz import resolve_tz_name
 from app.supabase_client import supabase, is_missing_relation_error
 from app.tools.readiness_tools import (
     biomarker_penalty,
@@ -18,7 +21,9 @@ def _recent_iso(days_ago: int, hour: int = 7) -> str:
 
 
 def _recent_date(days_ago: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).date().isoformat()
+    # Garmin dates a night by wake-up day, and readiness defaults to the athlete's local
+    # "today", so "last night's" row is dated today (days_ago=0).
+    return (datetime.now(ZoneInfo(resolve_tz_name())).date() - timedelta(days=days_ago)).isoformat()
 
 
 def _clear_readiness_tables():
@@ -133,7 +138,7 @@ def test_get_readiness_insufficient_data_does_not_invent():
 
 def test_get_readiness_sleep_only_renormalizes_and_low_confidence():
     _clear_readiness_tables()
-    day = _recent_date(1)
+    day = _recent_date(0)
     supabase.table("biometrics_daily").upsert({
         "user_id": 1,
         "date": day,
@@ -207,7 +212,7 @@ def test_get_readiness_activities_only():
 def test_get_readiness_full_signals_applies_biomarker_penalty():
     _clear_readiness_tables()
     # Several days so HRV/RHR baselines exist (do not score a single isolated point).
-    for i in range(1, 8):
+    for i in range(0, 7):
         supabase.table("biometrics_daily").upsert({
             "user_id": 1,
             "date": _recent_date(i),
@@ -291,7 +296,7 @@ def test_get_readiness_full_signals_applies_biomarker_penalty():
 
     # Penalty actually lowers the composite versus the same inputs without flags.
     _clear_readiness_tables()
-    for i in range(1, 8):
+    for i in range(0, 7):
         supabase.table("biometrics_daily").upsert({
             "user_id": 1,
             "date": _recent_date(i),
@@ -364,7 +369,7 @@ def test_hrv_value_without_baseline_or_status_is_omitted():
     _clear_readiness_tables()
     supabase.table("biometrics_daily").upsert({
         "user_id": 1,
-        "date": _recent_date(1),
+        "date": _recent_date(0),
         "hrv": 64,
         "hrv_ms": 64,
         "source": "garmin",
@@ -379,7 +384,7 @@ def test_localhost_readiness_route_binds_jwt(client, auth_headers):
     _clear_readiness_tables()
     supabase.table("biometrics_daily").upsert({
         "user_id": 1,
-        "date": _recent_date(1),
+        "date": _recent_date(0),
         "sleep_score": 77,
         "source": "garmin",
     }, on_conflict="user_id, date").execute()
@@ -401,7 +406,7 @@ def test_verify_mcp_tools_includes_readiness():
 
     supabase.table("biometrics_daily").upsert({
         "user_id": 1,
-        "date": _recent_date(1),
+        "date": _recent_date(0),
         "sleep_score": 80,
         "source": "garmin",
     }, on_conflict="user_id, date").execute()
@@ -429,7 +434,7 @@ def test_get_readiness_lab_panels_pgrst205_still_scores_garmin_sleep_and_load():
     _clear_readiness_tables()
     supabase.table("biometrics_daily").upsert({
         "user_id": 1,
-        "date": _recent_date(1),
+        "date": _recent_date(0),
         "sleep_score": 82,
         "sleep_hours": 7.5,
         "source": "garmin",
@@ -499,3 +504,64 @@ def test_get_readiness_does_not_query_generic_activities_when_table_missing():
     assert "residual_fatigue" in ids
     assert all("activities" not in (m.get("reason") or "") or m["id"] != "residual_fatigue" for m in res["missing"])
 
+
+
+def _bio(day, **fields):
+    supabase.table("biometrics_daily").upsert(
+        {"user_id": 1, "date": day, "source": "garmin", **fields}, on_conflict="user_id, date"
+    ).execute()
+
+
+def test_prior_night_is_pending_not_presented_as_last_night():
+    """Dec 5 shape: today's sleep has not synced, yesterday's row is a short bad night."""
+    _clear_readiness_tables()
+    today, prior = _recent_date(0), _recent_date(1)
+    _bio(prior, sleep_score=19, sleep_hours=3.4, hrv=43, hrv_status="UNBALANCED", resting_hr=55)
+    _bio(today, resting_hr=55, body_battery=60, stress_level=22)
+    res = get_readiness(user_id="1", as_of=today)
+    ids = {c["id"] for c in res["components"]}
+    assert "sleep" not in ids and "hrv" not in ids
+    status = res["sleep_status"]
+    assert status["state"] == "pending"
+    assert status["expected_date"] == today
+    assert status["latest_sleep_date"] == prior
+    assert status["latest_sleep_hours"] == 3.4
+    assert status["included_in_score"] is False
+    reasons = {m["id"]: m["reason"] for m in res["missing"]}
+    assert prior in reasons["sleep"] and "not used" in reasons["sleep"]
+    assert prior in reasons["hrv"]
+    assert any("pending" in n and prior in n for n in res["notes"])
+    # The bad prior night must not drag the score down.
+    assert res["score"] is None or res["score"] > 50
+
+
+def test_current_night_is_scored_and_marked_current():
+    _clear_readiness_tables()
+    today = _recent_date(0)
+    _bio(today, sleep_score=83, sleep_hours=8.8, resting_hr=54)
+    res = get_readiness(user_id="1", as_of=today)
+    assert res["sleep_status"]["state"] == "current"
+    assert res["sleep_status"]["sleep_date"] == today
+    assert "sleep" in {c["id"] for c in res["components"]}
+    assert "flag" not in res["sleep_status"]
+
+
+def test_very_short_current_night_is_flagged_but_not_invented_or_rewritten():
+    _clear_readiness_tables()
+    today = _recent_date(0)
+    _bio(today, sleep_score=19, sleep_hours=3.4, resting_hr=55)
+    res = get_readiness(user_id="1", as_of=today)
+    assert res["sleep_status"]["flag"] == "very_short_night"
+    sleep = next(c for c in res["components"] if c["id"] == "sleep")
+    assert sleep["score"] == 19.0
+    assert any("very short" in n for n in res["notes"])
+
+
+def test_historical_as_of_uses_that_days_night():
+    _clear_readiness_tables()
+    d1, d0 = _recent_date(1), _recent_date(0)
+    _bio(d1, sleep_score=55, sleep_hours=5.4, resting_hr=53)
+    _bio(d0, sleep_score=83, sleep_hours=8.8, resting_hr=54)
+    res = get_readiness(user_id="1", as_of=d1)
+    assert res["sleep_status"]["state"] == "current"
+    assert res["sleep_status"]["sleep_date"] == d1

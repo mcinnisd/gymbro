@@ -125,7 +125,7 @@ neither has fired. Windows before 05:00 are ignored. A heart-rate series that
 simply stops is not synced yet, not off-wrist. Today's missing or empty row is
 never filled from yesterday. Timezone is the athlete's configured zone:
 argument, `goals.timezone`, then `GYMBRO_ATHLETE_TIMEZONE` (David is
-currently `America/Detroit`).
+currently `America/Los_Angeles`; set `goals.timezone` when it changes). A medium-confidence `activity` wake is ignored before 06:00 local.
 
 ```bash
 PYTHONPATH=. python -m app.garmin.cli wake-status --user-id 2

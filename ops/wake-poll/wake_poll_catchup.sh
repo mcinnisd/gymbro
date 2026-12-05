@@ -4,13 +4,15 @@
 # Cron calls this every minute 07:00–11:59 and at @reboot.
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/athlete_tz.sh"
+
 OPS="${GYMBRO_OPS_DIR:-/workspace/gymbro-ops}"
 SLOT_DIR="$OPS/slots"
 MARKER_DIR="$OPS/markers"
 trigger="${1:-catchup}"
 
 # WAKE_POLL_NOW ("YYYY-MM-DD HH:MM") is for tests.
-read -r today h m < <(TZ=America/Detroit date -d "${WAKE_POLL_NOW:-now}" +'%F %H %M')
+read -r today h m < <(TZ="$ATHLETE_TZ" date -d "${WAKE_POLL_NOW:-now}" +'%F %H %M')
 mins=$(( 10#$h * 60 + 10#$m ))
 # Window: slots 07:00 through 11:00, catch-up allowed until 11:59.
 (( mins >= 7 * 60 && mins < 12 * 60 )) || exit 0
