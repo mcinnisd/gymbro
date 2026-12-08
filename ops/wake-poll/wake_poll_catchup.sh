@@ -25,6 +25,24 @@ slot_min=$(( mins / 15 * 15 ))
 (( slot_min > 11 * 60 )) && slot_min=$(( 11 * 60 ))
 slot="$(printf '%02d:%02d' $(( slot_min / 60 )) $(( slot_min % 60 )))"
 
-[[ -e "$MARKER_DIR/wake-up-$today" ]] && exit 0
+# Optional Metis fan-out (metis-wake.env, mode 600). Do not echo.
+METIS_ENV_FILE="$OPS/metis-wake.env"
+if [[ -f "$METIS_ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$METIS_ENV_FILE"
+  set +a
+fi
+metis_pending=0
+if [[ -n "${METIS_WAKE_WEBHOOK_URL:-}" && -n "${METIS_WAKE_WEBHOOK_KEY:-}" ]] \
+   && [[ ! -e "$MARKER_DIR/metis-wake-up-$today" ]]; then
+  metis_pending=1
+fi
+# Skip only when every configured delivery for today is done. The Metis marker
+# is independent of the Chiron marker, so a Chiron wake-up does not hide a
+# Metis delivery that still needs to happen (and vice versa).
+if [[ -e "$MARKER_DIR/wake-up-$today" && "$metis_pending" -eq 0 ]]; then
+  exit 0
+fi
 [[ -e "$SLOT_DIR/$today/${slot/:/}.started" ]] && exit 0
 exec "$OPS/wake_poll_cron.sh" --trigger "$trigger" --slot "$slot"

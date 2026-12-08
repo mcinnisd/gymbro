@@ -19,3 +19,32 @@ once-per-day marker use the same zone.
 - `ensure_cron.sh` (every 10 minutes, and safe to call from any routine) restarts the cron daemon and reinstalls the crontab when needed, and logs fixes to `cron-health.log`. Cron cannot restart itself after a box rebuild, so routines that run on the box should call it too.
 
 Promote: `git pull` in `/workspace/gymbro-prod`, then `ops/wake-poll/install.sh`.
+
+## Webhook fan-out (Chiron + Metis)
+
+When wake-poll returns `state=up`, the poller POSTs the JSON event
+`{"event":"wake_up","date":"...","signal":"...","wake_time":"..."}` to each
+configured webhook, with `Authorization: Bearer <key>`:
+
+| Target | URL / key | Env file (mode 600, not in git) | Once-per-day marker |
+|---|---|---|---|
+| Chiron wake coach | `CHIRON_WAKE_WEBHOOK_URL` / `CHIRON_WAKE_WEBHOOK_KEY` | `/workspace/gymbro-ops/wake.env` | `markers/wake-up-<sleep date>` |
+| Metis morning brief | `METIS_WAKE_WEBHOOK_URL` / `METIS_WAKE_WEBHOOK_KEY` | `/workspace/gymbro-ops/metis-wake.env` | `markers/metis-wake-up-<sleep date>` |
+
+- The Metis fan-out is off unless **both** `METIS_WAKE_WEBHOOK_URL` and
+  `METIS_WAKE_WEBHOOK_KEY` are set. `wake_poll_cron.sh` and
+  `wake_poll_catchup.sh` source `metis-wake.env` if it exists.
+- The two deliveries are independent. Metis is attempted after the Chiron POST
+  whether or not that POST succeeded, and a Metis failure never changes the exit
+  code or the Chiron marker. Each marker is written only after a 2xx from its
+  own webhook, so a failed delivery is retried by a later slot without
+  re-sending the one that already succeeded.
+- Catch-up: `wake_poll_catchup.sh` skips a missed slot only when the Chiron
+  marker exists and Metis is either not configured or already delivered
+  (`metis-wake-up-<date>` exists). Otherwise it runs the slot, and
+  `wake_poll_cron.sh` sends only the deliveries still missing.
+- Log lines in `wake-poll.log`: `metis posted wake_up date=... http=...`,
+  `metis webhook POST failed date=... http=...`, or
+  `metis webhook POST failed to start ...`. URLs and keys are never logged.
+- Enable: create `/workspace/gymbro-ops/metis-wake.env` (chmod 600) with the two
+  `METIS_WAKE_WEBHOOK_*` variables. No crontab change is needed.

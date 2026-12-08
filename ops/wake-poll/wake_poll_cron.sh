@@ -2,6 +2,9 @@
 # Production wake poll for Chiron. Runs wake-poll for users.id=2 from
 # /workspace/gymbro-prod and, at most once per local sleep date, POSTs a
 # wake_up event to CHIRON_WAKE_WEBHOOK_URL when that result is state=up.
+# The same event is also fanned out to Metis's morning-brief webhook
+# (METIS_WAKE_WEBHOOK_URL / METIS_WAKE_WEBHOOK_KEY from metis-wake.env) under
+# its own once-per-day marker. The two deliveries are independent.
 #
 # Every invocation logs a START line with its 15-minute slot before anything
 # else, and an END line with the exit code, so a skipped slot shows up as a
@@ -99,6 +102,12 @@ if [[ -f "$ENV_FILE" ]]; then
   # shellcheck disable=SC1091
   source "$ENV_FILE"
 fi
+METIS_ENV_FILE="$OPS/metis-wake.env"
+if [[ -f "$METIS_ENV_FILE" ]]; then
+  # Optional second webhook (Metis morning brief). Do not echo.
+  # shellcheck disable=SC1091
+  source "$METIS_ENV_FILE"
+fi
 set +a
 
 tmp_out="$(mktemp)"
@@ -163,17 +172,30 @@ if [[ -z "$day" ]]; then
   day="$(TZ="$ATHLETE_TZ" date +%F)"
 fi
 marker="$MARKER_DIR/wake-up-$day"
+metis_marker="$MARKER_DIR/metis-wake-up-$day"
 
-if [[ -e "$marker" ]]; then
+chiron_done=0
+[[ -e "$marker" ]] && chiron_done=1
+metis_configured=0
+if [[ -n "${METIS_WAKE_WEBHOOK_URL:-}" && -n "${METIS_WAKE_WEBHOOK_KEY:-}" ]]; then
+  metis_configured=1
+fi
+metis_done=0
+[[ -e "$metis_marker" ]] && metis_done=1
+
+if [[ "$chiron_done" -eq 1 ]]; then
   echo "[$ts] already notified for $day (marker exists)" >>"$LOG"
+fi
+# Nothing left to deliver today: same exit as before when Metis is not set up.
+if [[ "$chiron_done" -eq 1 ]] && { [[ "$metis_configured" -eq 0 ]] || [[ "$metis_done" -eq 1 ]]; }; then
   exit 0
 fi
 
 url="${CHIRON_WAKE_WEBHOOK_URL:-}"
 key="${CHIRON_WAKE_WEBHOOK_KEY:-}"
-if [[ -z "$url" ]]; then
+if [[ "$chiron_done" -eq 0 && -z "$url" ]]; then
   echo "[$ts] state=up date=$day; webhook unset, skipping POST" >>"$LOG"
-  exit 0
+  chiron_done=1  # nothing to send to Chiron; do not fail, still try Metis
 fi
 
 payload="$(
@@ -189,23 +211,57 @@ print(json.dumps({
 PY
 )"
 
-http_code="$(
-  curl -sS -o /tmp/wake-webhook-body.txt -w '%{http_code}' \
-    -X POST "$url" \
+# POST $payload to $1 (url) with bearer $2 (key); body goes to $3.
+# Prints the HTTP status. Never prints the URL or key.
+post_webhook() {
+  curl -sS -o "$3" -w '%{http_code}' \
+    -X POST "$1" \
     -H 'Content-Type: application/json' \
-    -H "Authorization: Bearer $key" \
+    -H "Authorization: Bearer $2" \
     --max-time 15 \
     --data "$payload"
-)" || {
-  echo "[$ts] webhook POST failed to start for $day" >>"$LOG"
-  exit 1
 }
 
-if [[ "$http_code" != 200 && "$http_code" != 201 && "$http_code" != 202 && "$http_code" != 204 ]]; then
-  echo "[$ts] webhook POST failed date=$day http=$http_code" >>"$LOG"
-  exit 1
+ok_status() {
+  [[ "$1" == 200 || "$1" == 201 || "$1" == 202 || "$1" == 204 ]]
+}
+
+chiron_rc=0
+if [[ "$chiron_done" -eq 0 ]]; then
+  set +e
+  http_code="$(post_webhook "$url" "$key" /tmp/wake-webhook-body.txt)"
+  post_rc=$?
+  set -e
+  if [[ "$post_rc" -ne 0 ]]; then
+    echo "[$ts] webhook POST failed to start for $day" >>"$LOG"
+    chiron_rc=1
+  elif ! ok_status "$http_code"; then
+    echo "[$ts] webhook POST failed date=$day http=$http_code" >>"$LOG"
+    chiron_rc=1
+  else
+    printf '%s\n' "$ts" >"$marker"
+    echo "[$ts] posted wake_up date=$day signal=${WAKE_SIGNAL:-} wake_time=${WAKE_TIME:-} http=$http_code" >>"$LOG"
+  fi
 fi
 
-printf '%s\n' "$ts" >"$marker"
-echo "[$ts] posted wake_up date=$day signal=${WAKE_SIGNAL:-} wake_time=${WAKE_TIME:-} http=$http_code" >>"$LOG"
-exit 0
+# Fan-out to Metis. Runs whether or not the Chiron POST above succeeded.
+# Its result never changes this script's exit code or the Chiron marker; a
+# failure leaves metis-wake-up-$day unwritten so a later slot retries Metis only.
+if [[ "$metis_configured" -eq 1 && "$metis_done" -eq 0 ]]; then
+  metis_body="$(mktemp)"
+  set +e
+  metis_http="$(post_webhook "$METIS_WAKE_WEBHOOK_URL" "$METIS_WAKE_WEBHOOK_KEY" "$metis_body")"
+  metis_rc=$?
+  set -e
+  rm -f "$metis_body"
+  if [[ "$metis_rc" -ne 0 ]]; then
+    echo "[$ts] metis webhook POST failed to start date=$day (curl exit=$metis_rc)" >>"$LOG"
+  elif ! ok_status "$metis_http"; then
+    echo "[$ts] metis webhook POST failed date=$day http=$metis_http" >>"$LOG"
+  else
+    printf '%s\n' "$ts" >"$metis_marker"
+    echo "[$ts] metis posted wake_up date=$day signal=${WAKE_SIGNAL:-} wake_time=${WAKE_TIME:-} http=$metis_http" >>"$LOG"
+  fi
+fi
+
+exit "$chiron_rc"
